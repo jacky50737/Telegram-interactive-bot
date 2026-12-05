@@ -53,7 +53,7 @@ Telegram的开源双向机器人。避免垃圾信息；让被限制的客户可
 
 ### 2. 获取代码/构建python venv
 ```
-git clone https://github.com/MiHaKun/Telegram-interactive-bot.git
+git clone https://github.com/jacky50737/Telegram-interactive-bot.git
 cd Telegram-interactive-bot
 python3 -m venv venv
 . venv/bin/activate
