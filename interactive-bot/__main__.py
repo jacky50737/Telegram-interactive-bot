@@ -6,7 +6,17 @@ from string import ascii_letters as letters
 
 import httpx
 import telegram
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaAnimation,
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+    ReplyParameters,
+    Update,
+)
 from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
@@ -460,6 +470,150 @@ async def forwarding_message_a2u(update: Update, context: ContextTypes.DEFAULT_T
         )
 
 
+def _build_input_media(msg: telegram.Message):
+    # 把一条带媒体的消息转成 InputMedia，用于 edit_message_media。不支持的类型返回 None
+    kwargs = {"caption": msg.caption, "caption_entities": msg.caption_entities}
+    if msg.photo:
+        return InputMediaPhoto(
+            msg.photo[-1].file_id, has_spoiler=msg.has_media_spoiler, **kwargs
+        )
+    if msg.video:
+        return InputMediaVideo(
+            msg.video.file_id, has_spoiler=msg.has_media_spoiler, **kwargs
+        )
+    # animation 消息同时带有 document 字段，必须先判断 animation
+    if msg.animation:
+        return InputMediaAnimation(
+            msg.animation.file_id, has_spoiler=msg.has_media_spoiler, **kwargs
+        )
+    if msg.audio:
+        return InputMediaAudio(msg.audio.file_id, **kwargs)
+    if msg.document:
+        return InputMediaDocument(msg.document.file_id, **kwargs)
+    return None
+
+
+# 客服在群组里编辑了消息，同步编辑用户侧对应的消息
+async def editing_message_a2u(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.edited_message
+    if not msg or not msg.message_thread_id:
+        return
+    u = db.query(User).filter(User.message_thread_id == msg.message_thread_id).first()
+    if not u:
+        return
+    msg_map = (
+        db.query(MessageMap)
+        .filter(
+            MessageMap.group_chat_message_id == msg.message_id,
+            MessageMap.user_id == u.user_id,
+        )
+        .first()
+    )
+    if not msg_map:
+        # 这条消息没有转发给用户过（比如发送失败、或对话关闭时发的），忽略
+        return
+    user_chat_id = u.user_id
+    user_msg_id = msg_map.user_chat_message_id
+    try:
+        if msg.text is not None:
+            await context.bot.edit_message_text(
+                msg.text,
+                chat_id=user_chat_id,
+                message_id=user_msg_id,
+                entities=msg.entities,
+                link_preview_options=msg.link_preview_options,
+            )
+        elif media := _build_input_media(msg):
+            # 一次调用同时覆盖 替换媒体 和 修改说明文字 两种情况
+            await context.bot.edit_message_media(
+                media, chat_id=user_chat_id, message_id=user_msg_id
+            )
+        elif msg.voice:
+            # 语音不能替换媒体，但可以改说明文字
+            await context.bot.edit_message_caption(
+                chat_id=user_chat_id,
+                message_id=user_msg_id,
+                caption=msg.caption,
+                caption_entities=msg.caption_entities,
+            )
+        else:
+            # 贴纸、位置、联系人等类型，无法同步编辑
+            return
+    except BadRequest as e:
+        if "not modified" in str(e).lower():
+            return
+        await msg.reply_html(f"编辑同步失败: {e}\n")
+    except Exception as e:
+        await msg.reply_html(f"编辑同步失败: {e}\n")
+
+
+# 用户编辑了消息：在客服群组里以“回复原消息”的方式发送新内容，并标示 [已編輯]
+async def editing_message_u2a(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.edited_message
+    if not msg:
+        return
+    user = update.effective_user
+    u = db.query(User).filter(User.user_id == user.id).first()
+    if not u or not u.message_thread_id:
+        return
+    message_thread_id = u.message_thread_id
+    if (
+        f := db.query(FormnStatus)
+        .filter(FormnStatus.message_thread_id == message_thread_id)
+        .first()
+    ):
+        if f.status == "closed":
+            return
+    msg_map = (
+        db.query(MessageMap)
+        .filter(
+            MessageMap.user_chat_message_id == msg.message_id,
+            MessageMap.user_id == user.id,
+        )
+        .first()
+    )
+    if not msg_map:
+        # 原消息没有转发到群组过（未通过验证、被限流、发送失败等），忽略
+        return
+    params = {
+        "message_thread_id": message_thread_id,
+        "parse_mode": "HTML",
+        "reply_parameters": ReplyParameters(
+            message_id=msg_map.group_chat_message_id,
+            allow_sending_without_reply=True,
+        ),
+    }
+    label = "<b>[已編輯]</b>"
+    try:
+        if msg.text is not None:
+            sent_msg = await context.bot.send_message(
+                admin_group_id,
+                f"{label}\n{msg.text_html}",
+                link_preview_options=msg.link_preview_options,
+                **params,
+            )
+        else:
+            caption = f"{label}\n{msg.caption_html}" if msg.caption else label
+            sent_msg = await context.bot.copy_message(
+                admin_group_id,
+                msg.chat.id,
+                msg.message_id,
+                caption=caption,
+                **params,
+            )
+        # 记录映射：客服回复这条 [已編輯] 消息时，用户侧会引用到自己的那条消息
+        db.add(
+            MessageMap(
+                user_chat_message_id=msg.message_id,
+                group_chat_message_id=sent_msg.message_id,
+                user_id=user.id,
+            )
+        )
+        db.commit()
+    except Exception as e:
+        logger.error(f"forward edited message of user {user.id} failed: {e}")
+
+
 async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user.id in admin_user_ids:
@@ -544,12 +698,32 @@ if __name__ == "__main__":
 
     application.add_handler(
         MessageHandler(
-            ~filters.COMMAND & filters.ChatType.PRIVATE, forwarding_message_u2a
+            ~filters.COMMAND
+            & filters.ChatType.PRIVATE
+            & filters.UpdateType.MESSAGE,
+            forwarding_message_u2a,
         )
     )
     application.add_handler(
         MessageHandler(
-            ~filters.COMMAND & filters.Chat([admin_group_id]), forwarding_message_a2u
+            ~filters.COMMAND
+            & filters.Chat([admin_group_id])
+            & filters.UpdateType.MESSAGE,
+            forwarding_message_a2u,
+        )
+    )
+    # 用户编辑消息 -> 在群组里回复原消息并标示 [已編輯]
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & filters.UpdateType.EDITED_MESSAGE,
+            editing_message_u2a,
+        )
+    )
+    # 客服编辑消息 -> 同步编辑用户侧的消息
+    application.add_handler(
+        MessageHandler(
+            filters.Chat([admin_group_id]) & filters.UpdateType.EDITED_MESSAGE,
+            editing_message_a2u,
         )
     )
     application.add_handler(
